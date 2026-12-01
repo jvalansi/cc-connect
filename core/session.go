@@ -21,6 +21,7 @@ type Session struct {
 	Name                string         `json:"name"`
 	AgentSessionID      string         `json:"agent_session_id"`
 	AgentType           string         `json:"agent_type,omitempty"`
+	Model               string         `json:"model,omitempty"` // per-session /model override; empty = agent default
 	PastAgentSessionIDs []string       `json:"past_agent_session_ids,omitempty"`
 	History             []HistoryEntry `json:"history"`
 	CreatedAt           time.Time      `json:"created_at"`
@@ -110,6 +111,20 @@ func (s *Session) GetAgentSessionID() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.AgentSessionID
+}
+
+// GetModel atomically reads the per-session model override.
+func (s *Session) GetModel() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Model
+}
+
+// SetModel atomically sets the per-session model override.
+func (s *Session) SetModel(model string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Model = model
 }
 
 // GetName atomically reads the session name.
@@ -623,6 +638,7 @@ func (sm *SessionManager) saveLocked() {
 			Name:                s.Name,
 			AgentSessionID:      agentSID,
 			AgentType:           s.AgentType,
+			Model:               s.Model,
 			PastAgentSessionIDs: append([]string(nil), s.PastAgentSessionIDs...),
 			History:             append([]HistoryEntry(nil), s.History...),
 			CreatedAt:           s.CreatedAt,

@@ -267,6 +267,7 @@ const (
 	MsgReplyFooterRemaining MsgKey = "reply_footer_remaining"
 	MsgModelCurrent          MsgKey = "model_current"
 	MsgModelChanged          MsgKey = "model_changed"
+	MsgModelChangedSession   MsgKey = "model_changed_session"
 	MsgModelChangeFailed     MsgKey = "model_change_failed"
 	MsgModelCardSwitching    MsgKey = "model_card_switching"
 	MsgModelCardSwitched     MsgKey = "model_card_switched"
@@ -2034,6 +2035,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "當前模型: %s",
 		LangJapanese:           "現在のモデル: %s",
 		LangSpanish:            "Modelo actual: %s",
+	},
+	MsgModelChangedSession: {
+		LangEnglish:            "Model switched to `%s` for this session only.",
+		LangChinese:            "仅当前会话的模型已切换为 `%s`。",
+		LangTraditionalChinese: "僅目前會話的模型已切換為 `%s`。",
+		LangJapanese:           "このセッションのみモデルを `%s` に切り替えました。",
+		LangSpanish:            "Modelo cambiado a `%s` solo para esta sesión.",
 	},
 	MsgModelChanged: {
 		LangEnglish:            "Model switched to `%s`. New sessions will use this model.",

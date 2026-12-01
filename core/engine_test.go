@@ -12143,3 +12143,95 @@ func TestHandleMessage_StarterContentOnlyOnFreshSession(t *testing.T) {
 		t.Fatalf("session with history: content = %q, starter must not repeat", resumed.Content)
 	}
 }
+
+// stubSessionModelAgent can start a session on its own model, so /model must
+// be scoped to the session instead of the agent or the config file.
+type stubSessionModelAgent struct {
+	stubModelModeAgent
+	started []string
+}
+
+func (a *stubSessionModelAgent) StartSessionWithModel(_ context.Context, _ string, model string) (AgentSession, error) {
+	a.started = append(a.started, model)
+	return &stubAgentSession{}, nil
+}
+
+func TestCmdModel_SessionScopedWhenAgentSupportsIt(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &stubSessionModelAgent{}
+	agent.model = "default-model"
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	saved := false
+	e.SetModelSaveFunc(func(string) error { saved = true; return nil })
+	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+
+	e.cmdModel(p, msg, []string{"custom/other"})
+
+	if saved {
+		t.Fatal("/model wrote the config file; want session-only switch")
+	}
+	if agent.model != "default-model" {
+		t.Fatalf("agent default = %q, want it unchanged", agent.model)
+	}
+	s := e.sessions.GetOrCreateActive(msg.SessionKey)
+	if got := s.GetModel(); got != "custom/other" {
+		t.Fatalf("session model = %q, want custom/other", got)
+	}
+	if got := e.sessions.GetOrCreateActive("test:user2").GetModel(); got != "" {
+		t.Fatalf("other session model = %q, want empty", got)
+	}
+
+	if got := sessionModelOrDefault(agent, e.sessions, msg.SessionKey); got != "custom/other" {
+		t.Fatalf("displayed model = %q, want custom/other", got)
+	}
+	if got := sessionModelOrDefault(agent, e.sessions, "test:nobody"); got != "default-model" {
+		t.Fatalf("displayed model for a key without session = %q, want default-model", got)
+	}
+	if e.sessions.ActiveSessionID("test:nobody") != "" {
+		t.Fatal("displaying the model created a session")
+	}
+
+	if _, err := startAgentSession(context.Background(), agent, "", s.GetModel()); err != nil {
+		t.Fatal(err)
+	}
+	if len(agent.started) != 1 || agent.started[0] != "custom/other" {
+		t.Fatalf("started with %v, want [custom/other]", agent.started)
+	}
+}
+
+func TestCmdModel_SessionOverrideSurvivesReloadAndResets(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &stubSessionModelAgent{}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	store := filepath.Join(t.TempDir(), "sessions.json")
+	e.sessions = NewSessionManager(store)
+	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+
+	e.cmdModel(p, msg, []string{"custom/other"})
+	if got := NewSessionManager(store).GetOrCreateActive(msg.SessionKey).GetModel(); got != "custom/other" {
+		t.Fatalf("reloaded session model = %q, want custom/other", got)
+	}
+
+	e.cmdModel(p, msg, []string{"default"})
+	if got := e.sessions.GetOrCreateActive(msg.SessionKey).GetModel(); got != "" {
+		t.Fatalf("session model after /model default = %q, want empty", got)
+	}
+}
+
+func TestCmdModel_ActiveProviderKeepsProviderScopedSwitch(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &stubSessionModelAgent{}
+	agent.providers = []ProviderConfig{{Name: "router", Model: "a"}}
+	agent.active = "router"
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+
+	e.cmdModel(p, msg, []string{"custom/other"})
+
+	if got := e.sessions.GetOrCreateActive(msg.SessionKey).GetModel(); got != "" {
+		t.Fatalf("session model = %q, want empty with an active provider", got)
+	}
+	if got := agent.GetModel(); got != "custom/other" {
+		t.Fatalf("provider model = %q, want custom/other", got)
+	}
+}

@@ -401,6 +401,12 @@ func (a *Agent) SetPlatformPrompt(prompt string) {
 
 // StartSession creates a persistent interactive Claude Code session.
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
+	return a.StartSessionWithModel(ctx, sessionID, "")
+}
+
+// StartSessionWithModel is StartSession with a per-session model that takes
+// precedence over the agent and provider default. Empty means the default.
+func (a *Agent) StartSessionWithModel(ctx context.Context, sessionID, modelOverride string) (core.AgentSession, error) {
 	a.mu.Lock()
 	tools := make([]string, len(a.allowedTools))
 	copy(tools, a.allowedTools)
@@ -418,6 +424,9 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 		if m := a.providers[activeIdx].Model; m != "" {
 			model = m
 		}
+	}
+	if modelOverride != "" {
+		model = modelOverride
 	}
 	slog.Debug("claudecode: StartSession provider state",
 		"activeIdx", activeIdx,

@@ -3094,7 +3094,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	startSessionID := session.GetAgentSessionID()
 	isResume := startSessionID != ""
 	startAt := time.Now()
-	agentSession, err := agent.StartSession(e.ctx, startSessionID)
+	agentSession, err := startAgentSession(e.ctx, agent, startSessionID, session.GetModel())
 	startElapsed := time.Since(startAt)
 	if err != nil {
 		// If resume/continue failed, try a fresh session as fallback.
@@ -3103,7 +3103,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 				"session_key", sessionKey, "failed_session_id", startSessionID,
 				"error", err, "elapsed", startElapsed)
 			startAt = time.Now()
-			agentSession, err = agent.StartSession(e.ctx, "")
+			agentSession, err = startAgentSession(e.ctx, agent, "", session.GetModel())
 			startElapsed = time.Since(startAt)
 			if err == nil {
 				slog.Info("fresh session started after resume failure",
@@ -7581,7 +7581,7 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 			models := switcher.AvailableModels(fetchCtx)
 
 			var sb strings.Builder
-			current := switcher.GetModel()
+			current := sessionModelOrDefault(switcher, sessions, msg.SessionKey)
 			if current == "" {
 				sb.WriteString(e.i18n.T(MsgModelDefault))
 			} else {
@@ -7648,7 +7648,7 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 		target = resolveModelSwitchTarget(target, models)
 	}
 
-	target, err = e.switchModelOnAgent(agent, target, agent == e.agent)
+	target, scoped, err := e.switchModelForSession(agent, sessions, msg.SessionKey, target)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelChangeFailed, err))
 		return
@@ -7660,7 +7660,11 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 	// natively without replaying history (no extra token cost).
 	sessions.Save()
 
-	e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelChanged, target))
+	changed := MsgModelChanged
+	if scoped {
+		changed = MsgModelChangedSession
+	}
+	e.reply(p, msg.ReplyCtx, e.i18n.Tf(changed, target))
 }
 
 // resolveModelAlias resolves a user-supplied string to a model name.
@@ -7722,6 +7726,67 @@ func parseModelSwitchArgs(args []string) (string, bool) {
 // persists the change so reloads keep the selected default.
 func (e *Engine) switchModel(target string) (string, error) {
 	return e.switchModelOnAgent(e.agent, target, true)
+}
+
+// sessionScopedModel reports whether /model applies to one session for this
+// agent. With an active provider the model belongs to the provider entry, so
+// a session override would outlive a provider switch; keep the old behavior.
+func sessionScopedModel(agent Agent) bool {
+	if _, ok := agent.(SessionModelStarter); !ok {
+		return false
+	}
+	if ps, ok := agent.(ProviderSwitcher); ok && ps.GetActiveProvider() != nil {
+		return false
+	}
+	return true
+}
+
+// switchModelForSession applies a chat-originated /model selection. Agents that
+// can start a session with its own model get the override stored on the active
+// session only, so other sessions, the agent default and the config file are
+// untouched; "default" clears the override. Other agents fall back to switching
+// the agent itself. scoped reports which of the two happened.
+func (e *Engine) switchModelForSession(agent Agent, sessions *SessionManager, sessionKey, target string) (resolved string, scoped bool, err error) {
+	if !sessionScopedModel(agent) || sessions == nil || sessionKey == "" {
+		resolved, err = e.switchModelOnAgent(agent, target, agent == e.agent)
+		return resolved, false, err
+	}
+	model := target
+	if strings.EqualFold(target, "default") {
+		model = ""
+	}
+	s := sessions.GetOrCreateActive(sessionKey)
+	s.SetModel(model)
+	// The session may be active under other keys (cron run threads); stop
+	// their live agents so they restart on the new model too.
+	for _, key := range sessions.KeysWithActiveSession(s.ID) {
+		if key != sessionKey {
+			e.cleanupInteractiveState(e.interactiveKeyForSessionKey(key))
+		}
+	}
+	return target, true, nil
+}
+
+// sessionModelOrDefault returns the model the active session of sessionKey
+// runs on: its own override when set, otherwise the agent default.
+func sessionModelOrDefault(switcher ModelSwitcher, sessions *SessionManager, sessionKey string) string {
+	if agent, ok := switcher.(Agent); ok && sessionScopedModel(agent) && sessions != nil && sessionKey != "" {
+		if s := sessions.FindByID(sessions.ActiveSessionID(sessionKey)); s != nil {
+			if m := s.GetModel(); m != "" {
+				return m
+			}
+		}
+	}
+	return switcher.GetModel()
+}
+
+// startAgentSession starts an agent session, passing the per-session model
+// override to agents that support one.
+func startAgentSession(ctx context.Context, agent Agent, sessionID, model string) (AgentSession, error) {
+	if starter, ok := agent.(SessionModelStarter); ok && model != "" {
+		return starter.StartSessionWithModel(ctx, sessionID, model)
+	}
+	return agent.StartSession(ctx, sessionID)
 }
 
 // switchModelOnAgent applies a runtime model selection to the provided agent.
@@ -9464,7 +9529,7 @@ func (e *Engine) handleModelCardAction(args, sessionKey string) *Card {
 		cancel()
 	}
 
-	resolved, err := e.switchModelOnAgent(agent, target, agent == e.agent)
+	resolved, _, err := e.switchModelForSession(agent, sessions, sessionKey, target)
 	e.cleanupInteractiveState(e.interactiveKeyForSessionKey(sessionKey))
 	if err == nil {
 		sessions.Save()
@@ -10020,7 +10085,7 @@ func (e *Engine) pushDeleteModeResultCard(sessionKey string) {
 }
 
 func (e *Engine) performModelSwitchAsync(sessionKey string, state *interactiveState, agent Agent, sessions *SessionManager, target string) {
-	resolved, err := e.switchModelOnAgent(agent, target, agent == e.agent)
+	resolved, _, err := e.switchModelForSession(agent, sessions, sessionKey, target)
 	if err == nil {
 		sessions.Save()
 	}
@@ -10249,8 +10314,9 @@ func (e *Engine) renderModelCard(sessionKey string) *Card {
 	}
 
 	agent := e.agent
+	var sessions *SessionManager
 	if sessionKey != "" {
-		agent, _ = e.sessionContextForKey(sessionKey)
+		agent, sessions = e.sessionContextForKey(sessionKey)
 	}
 
 	switcher, ok := agent.(ModelSwitcher)
@@ -10261,7 +10327,7 @@ func (e *Engine) renderModelCard(sessionKey string) *Card {
 	fetchCtx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
 	defer cancel()
 	models := switcher.AvailableModels(fetchCtx)
-	current := switcher.GetModel()
+	current := sessionModelOrDefault(switcher, sessions, sessionKey)
 
 	var sb strings.Builder
 	if current == "" {

@@ -38,6 +38,7 @@ type claudeSession struct {
 	acceptEditsOnly atomic.Bool
 	dontAsk         atomic.Bool
 	workDir         string
+	model           string // --model this process was started with; "" = CLI default
 	ctx             context.Context
 	cancel          context.CancelFunc
 	done            chan struct{}
@@ -209,6 +210,7 @@ func newClaudeSession(ctx context.Context, workDir, cliBin string, cliExtraArgs 
 		stdin:               stdin,
 		events:              make(chan core.Event, 64),
 		workDir:             workDir,
+		model:               model,
 		ctx:                 sessionCtx,
 		cancel:              cancel,
 		done:                make(chan struct{}),
@@ -826,3 +828,7 @@ func filterEnv(env []string, key string) []string {
 	}
 	return out
 }
+
+// GetModel returns the model this session was started with, so the reply
+// footer shows a per-session /model override instead of the agent default.
+func (cs *claudeSession) GetModel() string { return cs.model }

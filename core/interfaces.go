@@ -403,6 +403,16 @@ type ModelSwitcher interface {
 	AvailableModels(ctx context.Context) []ModelOption
 }
 
+// SessionModelStarter is an optional interface for agents that can start a
+// session with a model that differs from the agent default. When an agent
+// implements it, /model applies to the current chat session only and neither
+// the agent default nor the config file is changed.
+type SessionModelStarter interface {
+	// StartSessionWithModel is StartSession with a model override; an empty
+	// model means the agent default.
+	StartSessionWithModel(ctx context.Context, sessionID, model string) (AgentSession, error)
+}
+
 // ReasoningEffortSwitcher is an optional interface for agents that support
 // runtime switching of reasoning effort.
 type ReasoningEffortSwitcher interface {
