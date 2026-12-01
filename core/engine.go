@@ -7758,10 +7758,13 @@ func (e *Engine) switchModelForSession(agent Agent, sessions *SessionManager, se
 	s := sessions.GetOrCreateActive(sessionKey)
 	s.SetModel(model)
 	// The session may be active under other keys (cron run threads); stop
-	// their live agents so they restart on the new model too.
-	for _, key := range sessions.KeysWithActiveSession(s.ID) {
-		if key != sessionKey {
-			e.cleanupInteractiveState(e.interactiveKeyForSessionKey(key))
+	// their idle agents so they restart on the new model too. A turn in
+	// flight is left alone and picks the model up on its next start.
+	if !s.Busy() {
+		for _, key := range sessions.KeysWithActiveSession(s.ID) {
+			if key != sessionKey {
+				e.cleanupInteractiveState(e.interactiveKeyForSessionKey(key))
+			}
 		}
 	}
 	return target, true, nil
@@ -7783,8 +7786,8 @@ func sessionModelOrDefault(switcher ModelSwitcher, sessions *SessionManager, ses
 // startAgentSession starts an agent session, passing the per-session model
 // override to agents that support one.
 func startAgentSession(ctx context.Context, agent Agent, sessionID, model string) (AgentSession, error) {
-	if starter, ok := agent.(SessionModelStarter); ok && model != "" {
-		return starter.StartSessionWithModel(ctx, sessionID, model)
+	if model != "" && sessionScopedModel(agent) {
+		return agent.(SessionModelStarter).StartSessionWithModel(ctx, sessionID, model)
 	}
 	return agent.StartSession(ctx, sessionID)
 }

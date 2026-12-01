@@ -12234,4 +12234,12 @@ func TestCmdModel_ActiveProviderKeepsProviderScopedSwitch(t *testing.T) {
 	if got := agent.GetModel(); got != "custom/other" {
 		t.Fatalf("provider model = %q, want custom/other", got)
 	}
+
+	// An override stored before the provider became active must not be used.
+	if _, err := startAgentSession(context.Background(), agent, "", "stale-override"); err != nil {
+		t.Fatal(err)
+	}
+	if len(agent.started) != 0 {
+		t.Fatalf("started with override %v despite an active provider", agent.started)
+	}
 }
