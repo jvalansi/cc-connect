@@ -38,6 +38,9 @@ type SendRequest struct {
 	// resume this agent session (e.g. one an external process ran) instead of
 	// starting fresh.
 	AgentSessionID string `json:"agent_session_id,omitempty"`
+	// Buttons are labels shown under the message (Discord only). A click
+	// sends the label plus the message text back into the channel's session.
+	Buttons []string `json:"buttons,omitempty"`
 }
 
 var agentSessionIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
@@ -158,6 +161,11 @@ func (s *APIServer) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := ValidateActionButtons(req.Message, req.Buttons); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
 	s.mu.RLock()
 	engine, ok := s.engines[req.Project]
 	s.mu.RUnlock()
@@ -179,7 +187,7 @@ func (s *APIServer) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := engine.SendToSessionAs(req.SessionKey, req.Message, req.Images, req.Files, req.AgentSessionID); err != nil {
+	if err := engine.SendToSessionAs(req.SessionKey, req.Message, req.Images, req.Files, req.AgentSessionID, req.Buttons); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}

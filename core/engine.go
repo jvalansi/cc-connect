@@ -3514,23 +3514,23 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				if autoApprove {
 					result = PermissionResult{Behavior: "allow", UpdatedInput: event.ToolInputRaw}
 				}
-			reqID := event.RequestID
-			respondCtx := ctx // capture current unsolicited reader context
-			go func() {
-				// Run in a goroutine to keep reader iterations fast, but honour
-				// the reader's context so we don't call into a dead session after
-				// stopUnsolicitedReader cancels the context.
-				select {
-				case <-respondCtx.Done():
-					return
-				default:
-				}
-				if err := agentSession.RespondPermission(reqID, result); err != nil {
-					if respondCtx.Err() == nil {
-						slog.Error("unsolicited: failed to respond permission", "error", err)
+				reqID := event.RequestID
+				respondCtx := ctx // capture current unsolicited reader context
+				go func() {
+					// Run in a goroutine to keep reader iterations fast, but honour
+					// the reader's context so we don't call into a dead session after
+					// stopUnsolicitedReader cancels the context.
+					select {
+					case <-respondCtx.Done():
+						return
+					default:
 					}
-				}
-			}()
+					if err := agentSession.RespondPermission(reqID, result); err != nil {
+						if respondCtx.Err() == nil {
+							slog.Error("unsolicited: failed to respond permission", "error", err)
+						}
+					}
+				}()
 				if !autoApprove {
 					toolName := event.ToolName
 					if toolName == "" {
@@ -8869,12 +8869,16 @@ func (e *Engine) SendToSession(sessionKey, message string) error {
 }
 
 func (e *Engine) SendToSessionWithAttachments(sessionKey, message string, images []ImageAttachment, files []FileAttachment) error {
-	return e.SendToSessionAs(sessionKey, message, images, files, "")
+	return e.SendToSessionAs(sessionKey, message, images, files, "", nil)
 }
 
 // SendToSessionAs is SendToSessionWithAttachments with the posts tagged so a
-// thread opened on them resumes agentSessionID (ignored when empty).
-func (e *Engine) SendToSessionAs(sessionKey, message string, images []ImageAttachment, files []FileAttachment, agentSessionID string) error {
+// thread opened on them resumes agentSessionID (ignored when empty), and
+// with buttons (labels, see ActionButtonRows) under the text message.
+func (e *Engine) SendToSessionAs(sessionKey, message string, images []ImageAttachment, files []FileAttachment, agentSessionID string, buttons []string) error {
+	if err := ValidateActionButtons(message, buttons); err != nil {
+		return err
+	}
 	e.interactiveMu.Lock()
 
 	var state *interactiveState
@@ -8893,10 +8897,10 @@ func (e *Engine) SendToSessionAs(sessionKey, message string, images []ImageAttac
 			state = s
 			break
 		}
-	} else if len(e.interactiveStates) > 1 && (len(images) > 0 || len(files) > 0) {
-		// Multiple sessions with attachments but no explicit sessionKey: ambiguous
+	} else if len(e.interactiveStates) > 1 && (len(images) > 0 || len(files) > 0 || len(buttons) > 0) {
+		// Multiple sessions with attachments or buttons but no explicit sessionKey: ambiguous
 		e.interactiveMu.Unlock()
-		return fmt.Errorf("multiple active sessions; must specify --session to send attachments")
+		return fmt.Errorf("multiple active sessions; must specify --session to send attachments or buttons")
 	} else {
 		// Multiple sessions but text-only: pick the first (legacy behavior)
 		for _, s := range e.interactiveStates {
@@ -8976,6 +8980,15 @@ func (e *Engine) SendToSessionAs(sessionKey, message string, images []ImageAttac
 		}
 	}
 
+	var buttonSender ActionButtonSender
+	if len(buttons) > 0 {
+		var ok bool
+		buttonSender, ok = p.(ActionButtonSender)
+		if !ok {
+			return fmt.Errorf("platform %s: buttons: %w", p.Name(), ErrNotSupported)
+		}
+	}
+
 	var imageSender ImageSender
 	if len(images) > 0 {
 		var ok bool
@@ -8998,7 +9011,13 @@ func (e *Engine) SendToSessionAs(sessionKey, message string, images []ImageAttac
 		if err := e.waitOutgoing(p); err != nil {
 			return err
 		}
-		if err := p.Send(e.ctx, replyCtx, message); err != nil {
+		var err error
+		if buttonSender != nil {
+			err = buttonSender.SendWithActionButtons(e.ctx, replyCtx, message, buttons)
+		} else {
+			err = p.Send(e.ctx, replyCtx, message)
+		}
+		if err != nil {
 			return err
 		}
 		if state != nil && (len(images) > 0 || len(files) > 0) {

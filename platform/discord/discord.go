@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/chenhg5/cc-connect/core"
 
@@ -24,6 +25,10 @@ func init() {
 }
 
 const maxDiscordLen = 2000
+
+// maxActionPostLen leaves room for the "> ✅ <label>" marker (label ≤ 80)
+// added on click, so the post never has to be trimmed.
+const maxActionPostLen = maxDiscordLen - 100
 
 type replyContext struct {
 	channelID  string
@@ -74,6 +79,7 @@ type Platform struct {
 	starterSweptAt             atomic.Int64 // unix time of the last expired-starter sweep
 	anchorSweptAt              atomic.Int64 // unix time of the last expired-anchor sweep
 	seenInteractions           sync.Map     // interaction ID dedup: prevents duplicate slash/button events
+	seenActionPosts            sync.Map     // message IDs whose action button was already clicked
 	self                       core.Platform
 
 	// Gateway health. discordgo reports a connection as open as soon as it
@@ -1060,31 +1066,60 @@ func reconstructCommand(data discordgo.ApplicationCommandInteractionData) string
 
 func (p *Platform) handleComponentInteraction(s *discordgo.Session, i *discordgo.InteractionCreate, userID, userName string) {
 	data := i.MessageComponentData()
-	if !strings.HasPrefix(data.CustomID, "cmd:") {
-		slog.Debug("discord: unknown component interaction", "custom_id", data.CustomID)
-		return
-	}
-
-	command := strings.TrimPrefix(data.CustomID, "cmd:")
 	origText := ""
 	if i.Message != nil {
 		origText = i.Message.Content
 	}
+	var command, marker, postID string
+	switch {
+	case strings.HasPrefix(data.CustomID, "cmd:"):
+		command = strings.TrimPrefix(data.CustomID, "cmd:")
+		marker = command
+	case strings.HasPrefix(data.CustomID, core.ActionButtonPrefix):
+		// One action per post: a double tap or two users clicking before
+		// the buttons are removed must not run it twice. Kept for the
+		// process lifetime (one entry per clicked post), unlike the 2-minute
+		// event dedup, since a live button could be clicked again later.
+		if i.Message != nil {
+			postID = i.Message.ID
+			if _, clicked := p.seenActionPosts.LoadOrStore(postID, struct{}{}); clicked {
+				slog.Info("discord: ignoring second click on action post", "msg_id", postID)
+				if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{Type: discordgo.InteractionResponseDeferredMessageUpdate}); err != nil {
+					slog.Warn("discord: ack of repeat click failed", "msg_id", postID, "error", err)
+				}
+				return
+			}
+		}
+		label := strings.TrimPrefix(data.CustomID, core.ActionButtonPrefix)
+		command = actionButtonMessage(label, origText)
+		marker = "✅ " + label
+	default:
+		slog.Debug("discord: unknown component interaction", "custom_id", data.CustomID)
+		return
+	}
+
 	emptyComponents := []discordgo.MessageComponent{}
 	if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
 		Type: discordgo.InteractionResponseUpdateMessage,
 		Data: &discordgo.InteractionResponseData{
-			Content:    origText + "\n\n> " + command,
+			Content:    withClickMarker(origText, marker),
 			Components: emptyComponents,
 		},
 	}); err != nil {
-		slog.Debug("discord: command component update failed", "error", err)
+		// Dispatch anyway: the edit may have applied server-side, and if the
+		// buttons are still live, seenActionPosts stops a second run.
+		slog.Warn("discord: command component update failed", "error", err)
 	}
 
 	channelID := i.ChannelID
 	ops := sessionThreadOps{session: p.session}
 	sessionKey := resolveSessionKeyForChannel(channelID, userID, p.shareSessionInChannel, p.threadIsolation, ops)
-	if anchored := p.anchorFor(userID, channelID); anchored != "" {
+	// An action post's click goes to the session that posted it, if known.
+	var replyTo []string
+	if postID != "" {
+		replyTo = []string{postID}
+	}
+	if anchored := p.anchorFor(userID, channelID, replyTo...); anchored != "" {
 		sessionKey = anchored
 	}
 	channelKey := ""
@@ -1191,6 +1226,34 @@ func (p *Platform) sendChannel(rc replyContext, content string) error {
 		}
 		p.rememberBotMessage(rc, sent.ID)
 	}
+	return nil
+}
+
+// SendWithActionButtons implements core.ActionButtonSender: it posts content
+// as one channel message with labels as buttons. One message only, because a
+// click quotes the post back to the agent and must carry all of it.
+func (p *Platform) SendWithActionButtons(ctx context.Context, rctx any, content string, labels []string) error {
+	var rc replyContext
+	switch c := rctx.(type) {
+	case replyContext:
+		rc = c
+	case *interactionReplyCtx: // session last driven by a slash command
+		rc = replyContext{channelID: c.channelID}
+	default:
+		return fmt.Errorf("discord: action buttons: invalid reply context type %T", rctx)
+	}
+	content = wrapTablesInCodeBlocks(content)
+	if n := utf8.RuneCountInString(content); n > maxActionPostLen {
+		return fmt.Errorf("discord: a message with buttons must fit in one post (%d characters, max %d)", n, maxActionPostLen)
+	}
+	sent, err := p.session.ChannelMessageSendComplex(rc.targetChannelID(), &discordgo.MessageSend{
+		Content:    content,
+		Components: buildDiscordActionRows(core.ActionButtonRows(labels)),
+	})
+	if err != nil {
+		return fmt.Errorf("discord: send with buttons: %w", err)
+	}
+	p.rememberBotMessage(rc, sent.ID)
 	return nil
 }
 
@@ -1308,6 +1371,25 @@ func (p *Platform) SendFile(ctx context.Context, rctx any, file core.FileAttachm
 	}
 }
 
+// actionButtonMessage is what the agent receives when an action button is
+// clicked: the label plus the post it was on, since the session handling the
+// click may not be the one that posted it (e.g. a new-per-run cron job).
+func actionButtonMessage(label, postText string) string {
+	quoted := "> " + strings.ReplaceAll(strings.TrimSpace(postText), "\n", "\n> ")
+	return fmt.Sprintf("[Clicked button %q on this message]\n%s", label, quoted)
+}
+
+// withClickMarker appends the clicked marker, trimming the post so the edit
+// stays within Discord's limit (a failed edit would leave the buttons live).
+func withClickMarker(post, marker string) string {
+	suffix := "\n\n> " + marker
+	r := []rune(post)
+	if room := maxDiscordLen - utf8.RuneCountInString(suffix); len(r) > room {
+		r = append(r[:max(room-1, 0)], '…')
+	}
+	return string(r) + suffix
+}
+
 func buildDiscordActionRows(rows [][]core.ButtonOption) []discordgo.MessageComponent {
 	components := make([]discordgo.MessageComponent, 0, len(rows))
 	for _, row := range rows {
@@ -1337,16 +1419,16 @@ func buildDiscordActionRows(rows [][]core.ButtonOption) []discordgo.MessageCompo
 }
 
 func (p *Platform) SendWithButtons(ctx context.Context, rctx any, content string, buttons [][]core.ButtonOption) error {
-	rc, ok := rctx.(*interactionReplyCtx)
-	if !ok {
-		return core.ErrNotSupported
-	}
 	if len(buttons) == 0 {
 		return fmt.Errorf("discord: no buttons provided")
 	}
 	components := buildDiscordActionRows(buttons)
 	if len(components) == 0 {
 		return fmt.Errorf("discord: no buttons provided")
+	}
+	rc, ok := rctx.(*interactionReplyCtx)
+	if !ok {
+		return core.ErrNotSupported
 	}
 	if err := p.sendInteraction(rc, content); err != nil {
 		return err
@@ -1368,6 +1450,7 @@ func (p *progressPlatform) ProgressUpdateInterval() time.Duration {
 var _ core.ImageSender = (*Platform)(nil)
 var _ core.FileSender = (*Platform)(nil)
 var _ core.InlineButtonSender = (*Platform)(nil)
+var _ core.ActionButtonSender = (*Platform)(nil)
 var _ core.ProgressStyleProvider = (*progressPlatform)(nil)
 var _ core.ProgressCardPayloadSupport = (*progressPlatform)(nil)
 var _ core.ProgressUpdateThrottler = (*progressPlatform)(nil)

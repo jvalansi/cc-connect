@@ -107,6 +107,12 @@ func parseSendArgs(args []string) (core.SendRequest, string, error) {
 			}
 			i++
 			filePaths = append(filePaths, args[i])
+		case "--button":
+			if i+1 >= len(args) {
+				return req, "", fmt.Errorf("--button requires a label")
+			}
+			i++
+			req.Buttons = append(req.Buttons, args[i])
 		case "--agent-session":
 			if i+1 >= len(args) {
 				return req, "", fmt.Errorf("--agent-session requires a value")
@@ -158,6 +164,9 @@ func parseSendArgs(args []string) (core.SendRequest, string, error) {
 
 	if req.Message == "" && len(req.Images) == 0 && len(req.Files) == 0 {
 		return req, "", fmt.Errorf("message or attachment is required")
+	}
+	if err := core.ValidateActionButtons(req.Message, req.Buttons); err != nil {
+		return req, "", err
 	}
 
 	return req, dataDir, nil
@@ -262,6 +271,10 @@ Options:
   -m, --message <text>     Message to send (preferred over positional args)
       --image <path>       Send an image attachment (repeatable)
       --file <path>        Send a file attachment (repeatable)
+      --button <label>     Add a button under the message (repeatable, Discord only).
+                           A click sends the label and the message text back
+                           into the channel's session. The message must fit in
+                           one Discord post (1900 characters).
       --stdin              Read message from stdin (best for long/special-char messages)
   -p, --project <name>     Target project (optional if only one project)
   -s, --session <key>      Target session key (optional, picks first active)
@@ -274,6 +287,7 @@ Examples:
   cc-connect send -m "Build completed successfully"
   cc-connect send --message "Chart generated" --image /tmp/chart.png
   cc-connect send --file /tmp/report.pdf
+  cc-connect send -m "Reply to Dana? Draft: ..." --button Send --button Skip
   cc-connect send --stdin <<'EOF'
     Long message with "special" chars, $variables, and newlines
   EOF`)

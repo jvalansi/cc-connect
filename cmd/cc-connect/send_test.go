@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -176,5 +177,24 @@ func TestBuildSendPayload_JSONRoundTrip(t *testing.T) {
 	}
 	if len(decoded.Files) != 1 || string(decoded.Files[0].Data) != "doc" {
 		t.Fatalf("decoded files = %#v", decoded.Files)
+	}
+}
+
+func TestParseSendArgs_Buttons(t *testing.T) {
+	req, _, err := parseSendArgs([]string{"-m", "Reply?", "--button", "Send", "--button", "Skip"})
+	if err != nil {
+		t.Fatalf("parseSendArgs: %v", err)
+	}
+	if len(req.Buttons) != 2 || req.Buttons[0] != "Send" || req.Buttons[1] != "Skip" {
+		t.Fatalf("buttons = %v", req.Buttons)
+	}
+	if _, _, err := parseSendArgs([]string{"--button", "Send", "--file", "/etc/hostname"}); err == nil {
+		t.Fatal("expected error: buttons without a message")
+	}
+	if _, _, err := parseSendArgs([]string{"-m", "x", "--button", strings.Repeat("é", 81)}); err == nil {
+		t.Fatal("expected error: label over 80 characters")
+	}
+	if _, _, err := parseSendArgs([]string{"-m", "x", "--button", "OK", "--button", "OK"}); err == nil {
+		t.Fatal("expected error: duplicate labels")
 	}
 }
