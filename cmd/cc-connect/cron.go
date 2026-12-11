@@ -452,7 +452,7 @@ func runCronEdit(args []string) {
 	// Parse value based on field type
 	var value any
 	switch field {
-	case "enabled", "mute":
+	case "enabled", "mute", "silent", "no_mention":
 		v, err := strconv.ParseBool(valueStr)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %s must be true or false\n", field)
@@ -567,6 +567,7 @@ Editable Fields (bool: true/false):
   enabled       Enable or disable the task
   mute          Suppress all messages
   silent        Suppress start notification
+  no_mention    Strip <@id> mentions from the agent's replies ([cron] failure_mention still alerts on failure)
 
 Editable Fields (int: number):
   timeout_mins  Max minutes per run (0 = no limit)

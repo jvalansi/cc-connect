@@ -260,6 +260,7 @@ const (
 	MsgCronBtnEnable    MsgKey = "cron_btn_enable"
 	MsgCronBtnDisable   MsgKey = "cron_btn_disable"
 	MsgCronBtnMute      MsgKey = "cron_btn_mute"
+	MsgCronJobFailed    MsgKey = "cron_job_failed"
 	MsgCronBtnUnmute    MsgKey = "cron_btn_unmute"
 	MsgCronBtnDelete    MsgKey = "cron_btn_delete"
 
@@ -1944,6 +1945,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "暫停",
 		LangJapanese:           "無効",
 		LangSpanish:            "Desactivar",
+	},
+	MsgCronJobFailed: {
+		LangEnglish:            "⚠️ Cron job %s (%s) failed: %v",
+		LangChinese:            "⚠️ 定时任务 %s（%s）失败：%v",
+		LangTraditionalChinese: "⚠️ 定時任務 %s（%s）失敗：%v",
+		LangJapanese:           "⚠️ 定期タスク %s（%s）が失敗しました: %v",
+		LangSpanish:            "⚠️ La tarea programada %s (%s) falló: %v",
 	},
 	MsgCronBtnMute: {
 		LangEnglish:            "Mute",

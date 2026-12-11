@@ -155,6 +155,8 @@ type Message struct {
 	ReplyCtx     any                 // platform-specific context needed for replying
 	FromVoice    bool                // true if message originated from voice transcription
 	ModeOverride string              // if set, temporarily override agent permission mode for this message
+	NoMention    bool                // strip <@id> mentions from the agent's replies to this message (cron no_mention)
+	TurnErr      *error              // if set, receives the agent failure (error event, timeout, exit) of this message's turn
 	// ResumeAgentSessionID, if set, is the agent session this message's session
 	// resumes when it has none yet (a thread opened on a tagged post).
 	ResumeAgentSessionID string

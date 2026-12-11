@@ -777,6 +777,7 @@ func main() {
 		if cfg.Cron.SessionMode != "" {
 			cronSched.SetDefaultSessionMode(cfg.Cron.SessionMode)
 		}
+		cronSched.SetFailureMention(cfg.Cron.FailureMention)
 		for i, e := range engines {
 			cronSched.RegisterEngine(cfg.Projects[i].Name, e)
 			e.SetCronScheduler(cronSched)

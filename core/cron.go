@@ -31,6 +31,7 @@ type CronJob struct {
 	Enabled     bool      `json:"enabled"`
 	Silent      *bool     `json:"silent,omitempty"`       // suppress start notification; nil = use global default
 	Mute        bool      `json:"mute,omitempty"`         // suppress ALL messages (start + result); job runs silently
+	NoMention   bool      `json:"no_mention,omitempty"`   // strip <@id> mentions from the agent's replies; failure alerts still mention
 	SessionMode string    `json:"session_mode,omitempty"` // "" or "reuse" = share active session; "new_per_run" = fresh session each run
 	Mode        string    `json:"mode,omitempty"`         // permission mode override for this job; "" = use project default
 	TimeoutMins *int      `json:"timeout_mins,omitempty"` // nil = default 30m wait; 0 = no limit; >0 = minutes
@@ -340,6 +341,11 @@ func updateJobField(job *CronJob, field string, value any) error {
 			job.Mute = v
 			return nil
 		}
+	case "no_mention":
+		if v, ok := value.(bool); ok {
+			job.NoMention = v
+			return nil
+		}
 	case "session_mode":
 		if v, ok := value.(string); ok {
 			job.SessionMode = v
@@ -403,6 +409,7 @@ type CronScheduler struct {
 	entries       map[string]cron.EntryID // job ID → cron entry
 	defaultSilent      bool   // global default for suppressing cron start notifications
 	defaultSessionMode string // global default session mode; "" = reuse, "new_per_run" = fresh session each run
+	failureMention     string // mention prefixed to the alert posted when a job fails or times out; "" = no alert
 }
 
 func NewCronScheduler(store *CronStore) *CronScheduler {
@@ -422,6 +429,12 @@ func (cs *CronScheduler) RegisterEngine(name string, e *Engine) {
 
 func (cs *CronScheduler) SetDefaultSilent(silent bool) {
 	cs.defaultSilent = silent
+}
+
+// SetFailureMention enables a chat alert, starting with mention (e.g. "<@123>"),
+// whenever a non-muted job fails or times out. Empty disables the alert.
+func (cs *CronScheduler) SetFailureMention(mention string) {
+	cs.failureMention = strings.TrimSpace(mention)
 }
 
 func (cs *CronScheduler) SetDefaultSessionMode(mode string) {
@@ -654,7 +667,7 @@ func (cs *CronScheduler) executeJob(jobID string) {
 		select {
 		case err = <-done:
 		case <-time.After(timeout):
-			err = fmt.Errorf("job timed out after %v", timeout)
+			err = fmt.Errorf("job timed out after %v (it may still be running)", timeout)
 		}
 	} else {
 		err = <-done
@@ -664,6 +677,11 @@ func (cs *CronScheduler) executeJob(jobID string) {
 
 	if err != nil {
 		slog.Error("cron: job failed", "id", jobID, "error", err)
+		if cs.failureMention != "" && !job.Mute {
+			if sendErr := engine.sendCronFailureAlert(job, cs.failureMention, err); sendErr != nil {
+				slog.Error("cron: failure alert not sent", "id", jobID, "error", sendErr)
+			}
+		}
 	} else {
 		slog.Info("cron: job completed", "id", jobID)
 	}

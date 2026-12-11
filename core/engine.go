@@ -340,6 +340,7 @@ type Engine struct {
 
 	// Interactive agent session management
 	interactiveMu     sync.Mutex
+	noMentionKeys     sync.Map // CC_SESSION_KEY of a running no_mention cron job → its interactive key
 	interactiveStates map[string]*interactiveState // key = sessionKey
 
 	platformLifecycleMu sync.Mutex
@@ -397,6 +398,8 @@ type interactiveState struct {
 	interruptAt            time.Time       // when the last interrupt was sent
 	interruptDone          chan struct{}   // closed once the last interrupt has been written; nil if none
 	approveAll             bool            // when true, auto-approve all permission requests for this session
+	noMention              bool            // strip <@id> mentions from the current turn's agent text (cron no_mention)
+	turnErr                *error          // where the current turn reports an agent failure (cron runs); nil = not tracked
 	fromVoice              bool            // true if current turn originated from voice transcription
 	sideText               string
 	deleteMode             *deleteModeState
@@ -1100,33 +1103,7 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 		Extra:      map[string]any{"job_id": job.ID, "job_description": job.Description},
 	})
 
-	sessionKey := job.SessionKey
-	platformName := ""
-	if idx := strings.Index(sessionKey, ":"); idx > 0 {
-		platformName = sessionKey[:idx]
-	}
-
-	var targetPlatform Platform
-	for _, p := range e.platforms {
-		if p.Name() == platformName {
-			targetPlatform = p
-			break
-		}
-	}
-	// Fallback: in multi-workspace mode the stored session key may be prefixed
-	// with the workspace path (e.g. "/home/user/project:slack:C123:U456").
-	// Search for a known platform name within the key and strip the prefix.
-	if targetPlatform == nil {
-		for _, p := range e.platforms {
-			needle := ":" + p.Name() + ":"
-			if idx := strings.Index(sessionKey, needle); idx >= 0 {
-				targetPlatform = p
-				platformName = p.Name()
-				sessionKey = sessionKey[idx+1:] // strip workspace prefix
-				break
-			}
-		}
-	}
+	targetPlatform, platformName, sessionKey := e.cronTargetPlatform(job.SessionKey)
 	if targetPlatform == nil {
 		return fmt.Errorf("platform %q not found for session %q", platformName, sessionKey)
 	}
@@ -1200,7 +1177,10 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 		Content:      job.Prompt,
 		ReplyCtx:     replyCtx,
 		ModeOverride: job.Mode,
+		NoMention:    job.NoMention,
 	}
+	var turnErr error
+	msg.TurnErr = &turnErr
 
 	// Resolve workspace-specific agent and sessions for multi-workspace mode.
 	// Priority: job.WorkDir (explicit) > workspace binding > global agent fallback.
@@ -1250,6 +1230,17 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 		useNewSession = job.UsesNewSessionPerRun()
 	}
 
+	// trackNoMention lets `cc-connect send` from this run (CC_SESSION_KEY = runSessionKey)
+	// find the run's state while the run lasts.
+	trackNoMention := func(iKey string) func() {
+		if !job.NoMention {
+			return func() {}
+		}
+		e.noMentionKeys.Store(runSessionKey, iKey)
+		// state.noMention stays set for late background output until the next turn resets it.
+		return func() { e.noMentionKeys.CompareAndDelete(runSessionKey, iKey) }
+	}
+
 	if useNewSession {
 		msg.SessionKey = runSessionKey
 		session := sessions.NewSideSession(runSessionKey, "cron-"+job.ID)
@@ -1266,9 +1257,11 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 		if workspaceDir != "" {
 			iKey = workspaceDir + ":" + iKey
 		}
+		untrack := trackNoMention(iKey)
 		e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, runSessionKey)
+		untrack()
 		e.cleanupInteractiveState(iKey)
-		return nil
+		return turnErr
 	}
 
 	session := sessions.GetOrCreateActive(sessionKey)
@@ -1295,8 +1288,75 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 		}
 		msg.SessionKey = runSessionKey
 	}
+	untrack := trackNoMention(wsKey(runSessionKey))
 	e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, wsKey(runSessionKey), workspaceDir, runSessionKey)
-	return nil
+	untrack()
+	return turnErr
+}
+
+// reportTurnErr hands an agent failure to the cron run that started this turn, if any.
+func reportTurnErr(state *interactiveState, err error) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.turnErr != nil && *state.turnErr == nil {
+		*state.turnErr = err
+	}
+}
+
+// interactiveNoMention reports whether the interactive state at iKey is in a no_mention cron turn.
+func (e *Engine) interactiveNoMention(iKey string) bool {
+	e.interactiveMu.Lock()
+	state := e.interactiveStates[iKey]
+	e.interactiveMu.Unlock()
+	if state == nil {
+		return false
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	return state.noMention
+}
+
+// cronTargetPlatform finds the platform a cron session key belongs to and
+// returns it with its name and the key stripped of any workspace prefix.
+func (e *Engine) cronTargetPlatform(sessionKey string) (Platform, string, string) {
+	platformName := ""
+	if idx := strings.Index(sessionKey, ":"); idx > 0 {
+		platformName = sessionKey[:idx]
+	}
+	for _, p := range e.platforms {
+		if p.Name() == platformName {
+			return p, platformName, sessionKey
+		}
+	}
+	// Fallback: in multi-workspace mode the stored session key may be prefixed
+	// with the workspace path (e.g. "/home/user/project:slack:C123:U456").
+	// Search for a known platform name within the key and strip the prefix.
+	for _, p := range e.platforms {
+		needle := ":" + p.Name() + ":"
+		if idx := strings.Index(sessionKey, needle); idx >= 0 {
+			return p, p.Name(), sessionKey[idx+1:]
+		}
+	}
+	return nil, platformName, sessionKey
+}
+
+// sendCronFailureAlert posts a failure notice starting with mention to the
+// job's chat. It goes straight to the platform, not through the session's
+// interactive state, which may still hold a muted job's discard wrapper.
+func (e *Engine) sendCronFailureAlert(job *CronJob, mention string, jobErr error) error {
+	p, platformName, sessionKey := e.cronTargetPlatform(job.SessionKey)
+	if p == nil {
+		return fmt.Errorf("platform %q not found for session %q", platformName, sessionKey)
+	}
+	rc, ok := p.(ReplyContextReconstructor)
+	if !ok {
+		return fmt.Errorf("platform %q does not support proactive messaging (cron)", platformName)
+	}
+	replyCtx, err := rc.ReconstructReplyCtx(sessionKey)
+	if err != nil {
+		return fmt.Errorf("reconstruct reply context: %w", err)
+	}
+	return e.sendWithError(p, replyCtx, mention+" "+e.i18n.Tf(MsgCronJobFailed, job.ID, cronRunTitle(job), truncateStr(jobErr.Error(), 1500)))
 }
 
 func cronRunTitle(job *CronJob) string {
@@ -2771,12 +2831,15 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	state.platform = p
 	state.replyCtx = msg.ReplyCtx
 	state.currentMessageID = msg.MessageID
+	state.noMention = msg.NoMention
+	state.turnErr = msg.TurnErr
 	state.mu.Unlock()
 	stopRecallMonitor := e.startMessageRecallMonitor(interactiveKey)
 	defer stopRecallMonitor()
 
 	if state.agentSession == nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgFailedToStartAgentSession))
+		reportTurnErr(state, errors.New("agent session failed to start"))
 		return
 	}
 
@@ -3429,6 +3492,7 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 			state.mu.Lock()
 			p := state.platform
 			replyCtx := state.replyCtx
+			noMention := state.noMention
 			state.mu.Unlock()
 
 			switch event.Type {
@@ -3459,8 +3523,11 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				if fullResponse == "" && len(textParts) > 0 {
 					fullResponse = strings.Join(textParts, "")
 				}
+				if noMention {
+					fullResponse = stripMentions(fullResponse)
+				}
 
-				if fullResponse != "" {
+				if strings.TrimSpace(fullResponse) != "" {
 					if e.showContextIndicator && event.InputTokens >= 100 {
 						fullResponse += contextIndicator(event.InputTokens)
 					}
@@ -3612,14 +3679,27 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	if replyAgent == nil {
 		replyAgent = e.agent
 	}
+	// Re-read per event: a queued user turn in this same loop resets the flag.
+	noMention := func() bool {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		return state.noMention
+	}
+	// Strip mentions from the joined text, so a mention split across streamed chunks is caught too.
+	unmention := func(content string) string {
+		if noMention() {
+			return stripMentions(content)
+		}
+		return content
+	}
 	workspaceRenderer := func(content string) string {
-		return e.renderOutgoingContentForWorkspace(state.platform, content, workspaceDir)
+		return e.renderOutgoingContentForWorkspace(state.platform, unmention(content), workspaceDir)
 	}
 	sendWorkspace := func(p Platform, replyCtx any, content string) {
-		e.sendForWorkspace(p, replyCtx, content, workspaceDir)
+		e.sendForWorkspace(p, replyCtx, unmention(content), workspaceDir)
 	}
 	sendWorkspaceWithError := func(p Platform, replyCtx any, content string) error {
-		return e.sendWithErrorForWorkspace(p, replyCtx, content, workspaceDir)
+		return e.sendWithErrorForWorkspace(p, replyCtx, unmention(content), workspaceDir)
 	}
 	sp := newStreamPreview(e.streamPreview, state.platform, state.replyCtx, e.ctx, workspaceRenderer)
 	cp := newCompactProgressWriter(e.ctx, state.platform, state.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), workspaceRenderer)
@@ -3681,6 +3761,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				p := state.platform
 				state.mu.Unlock()
 				e.send(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
+				reportTurnErr(state, fmt.Errorf("send prompt: %w", err))
 				return
 			}
 			continue
@@ -3699,6 +3780,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			p := state.platform
 			state.mu.Unlock()
 			e.send(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError), "agent session timed out (no response)"))
+			reportTurnErr(state, errors.New("agent session timed out (no response)"))
 			e.cleanupInteractiveState(sessionKey, state)
 			return
 		case <-e.ctx.Done():
@@ -4174,6 +4256,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// Earlier segments were already delivered.
 				fullResponse = strings.Join(textParts[segmentStart:], "")
 			}
+			if noMention() {
+				if stripped := stripMentions(fullResponse); strings.TrimSpace(stripped) == "" && strings.TrimSpace(fullResponse) != "" {
+					fullResponse = "NO_REPLY" // a bare mention leaves nothing to say
+				} else {
+					fullResponse = stripped
+				}
+			}
 			// An interrupted turn usually has nothing left to say.
 			interruptedEmpty := interrupted && strings.TrimSpace(fullResponse) == ""
 			if fullResponse == "" && !interruptedEmpty {
@@ -4410,6 +4499,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				remainingQueue := len(state.pendingMessages)
 				state.platform = queued.platform
 				state.replyCtx = queued.replyCtx
+				state.noMention = false
+				state.turnErr = nil
 				state.currentMessageID = queued.messageID
 				state.fromVoice = queued.fromVoice
 				state.mu.Unlock()
@@ -4524,6 +4615,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if event.Error != nil {
 				errMsg := event.Error.Error()
 				slog.Error("agent error", "error", event.Error)
+				reportTurnErr(state, event.Error)
 				e.hooks.Emit(HookEvent{
 					Event:      HookEventError,
 					SessionKey: sessionKey,
@@ -4566,6 +4658,7 @@ channelClosed:
 	state.eventsNeedResync = true
 	state.mu.Unlock()
 	e.notifyDroppedQueuedMessages(state, fmt.Errorf("agent process exited"))
+	reportTurnErr(state, errors.New("agent process exited"))
 	e.cleanupInteractiveState(sessionKey, state)
 
 	if len(textParts) > 0 {
@@ -4699,6 +4792,8 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		queued, prompt := e.takePendingLocked(state)
 		state.platform = queued.platform
 		state.replyCtx = queued.replyCtx
+		state.noMention = false
+		state.turnErr = nil
 		state.currentMessageID = queued.messageID
 		state.fromVoice = queued.fromVoice
 		state.mu.Unlock()
@@ -8215,6 +8310,8 @@ func (e *Engine) runCompress(state *interactiveState, session *Session, sessions
 	state.mu.Lock()
 	state.platform = p
 	state.replyCtx = replyCtx
+	state.noMention = false
+	state.turnErr = nil
 	state.mu.Unlock()
 
 	drainEvents(state.agentSession.Events())
@@ -8878,6 +8975,16 @@ func (e *Engine) SendToSessionWithAttachments(sessionKey, message string, images
 func (e *Engine) SendToSessionAs(sessionKey, message string, images []ImageAttachment, files []FileAttachment, agentSessionID string, buttons []string) error {
 	if err := ValidateActionButtons(message, buttons); err != nil {
 		return err
+	}
+	if iKey, ok := e.noMentionKeys.Load(sessionKey); ok && e.interactiveNoMention(iKey.(string)) {
+		message = stripMentions(message)
+		if strings.TrimSpace(message) == "" {
+			if len(buttons) > 0 {
+				message = "👇" // keep the button post; it needs some text
+			} else if len(images) == 0 && len(files) == 0 {
+				return nil // nothing left but the mention
+			}
+		}
 	}
 	e.interactiveMu.Lock()
 
@@ -13770,6 +13877,30 @@ var silentReplyRe = regexp.MustCompile(`(?i)^\s*NO_REPLY\s*$`)
 // markdown emphasis (`*`). Lets agents that narrate their reasoning before the marker
 // still suppress the marker from the delivered text (mirroring OpenClaw's stripSilentToken).
 var silentReplyTrailingRe = regexp.MustCompile(`(?i)(?:^|\s+|\*+)NO_REPLY\s*$`)
+
+// mentionRe matches user/role mentions (Discord <@123>, <@!123>, <@&123>; Slack <@U123>)
+// and Slack channel pings (<!here>), plus trailing spaces.
+var mentionRe = regexp.MustCompile(`(?:<@[!&]?[A-Za-z0-9]+(?:\|[^>]*)?>|<!(?:here|channel|everyone|subteam\^[A-Za-z0-9]+)(?:\|[^>]*)?>)[ \t]*`)
+
+// broadcastRe matches Discord @everyone / @here; stripMentions skips matches inside a word or email address.
+var broadcastRe = regexp.MustCompile(`@(?:everyone|here)\b[ \t]*`)
+
+// stripMentions removes mentions from text a cron job flagged no_mention sends.
+func stripMentions(text string) string {
+	text = mentionRe.ReplaceAllString(text, "")
+	var b strings.Builder
+	last := 0
+	for _, m := range broadcastRe.FindAllStringIndex(text, -1) {
+		// Keep "@here" inside an email address or word (admin@everyone.org); strip it after spaces, markdown or CJK.
+		if r, _ := utf8.DecodeLastRuneInString(text[:m[0]]); m[0] > 0 && strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-+", r) {
+			continue
+		}
+		b.WriteString(text[last:m[0]])
+		last = m[1]
+	}
+	b.WriteString(text[last:])
+	return b.String()
+}
 
 // isSilentReply reports whether text is exactly a NO_REPLY marker.
 func isSilentReply(text string) bool {

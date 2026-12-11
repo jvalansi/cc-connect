@@ -274,6 +274,7 @@ level = "info" # debug, info, warn, error
 #                            # 静默模式：不发送定时任务开始执行的通知消息（默认 false）
 # session_mode = "reuse"     # Default session mode for all cron jobs: "reuse" (default) or "new_per_run"
 #                            # 定时任务默认会话模式："reuse"（复用活跃会话）或 "new_per_run"（每次新建会话）
+# failure_mention = "<@123>" # Post an alert starting with this mention when a job fails or times out (default: off)
 
 # =============================================================================
 # Webhook / 外部 Webhook 端点

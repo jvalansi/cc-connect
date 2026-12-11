@@ -126,6 +126,8 @@ type Config struct {
 type CronConfig struct {
 	Silent      *bool  `toml:"silent"`       // suppress cron start notification; default false
 	SessionMode string `toml:"session_mode"` // default session mode: "" or "reuse" (default) or "new_per_run"
+	// FailureMention, e.g. "<@123>", is posted with an alert when a non-muted job fails or times out; "" = no alert
+	FailureMention string `toml:"failure_mention"`
 }
 
 // QueueConfig controls the per-session message queue.
