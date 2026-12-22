@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -99,8 +100,12 @@ func (a *Agent) runClaudeUsageProbe(ctx context.Context) (string, error) {
 	}()
 
 	terminal := newClaudeUsageTerminal()
-	readDone := make(chan error, 1)
+	// readDone is closed, not sent on: the loop below and the cleanup both wait
+	// for it, so a single value taken by the loop would hang the cleanup.
+	var readErr error
+	readDone := make(chan struct{})
 	go func() {
+		defer close(readDone)
 		buf := make([]byte, 4096)
 		for {
 			n, err := ptmx.Read(buf)
@@ -108,10 +113,9 @@ func (a *Agent) runClaudeUsageProbe(ctx context.Context) (string, error) {
 				terminal.Write(buf[:n])
 			}
 			if err != nil {
-				if errors.Is(err, io.EOF) || errors.Is(err, os.ErrClosed) {
-					readDone <- nil
-				} else {
-					readDone <- err
+				// Linux reports EIO, not EOF, once the child side of a pty closes.
+				if !errors.Is(err, io.EOF) && !errors.Is(err, os.ErrClosed) && !errors.Is(err, syscall.EIO) {
+					readErr = err
 				}
 				return
 			}
@@ -141,6 +145,7 @@ func (a *Agent) runClaudeUsageProbe(ctx context.Context) (string, error) {
 		lastScreen  string
 		lastChange  = time.Now()
 		usageScreen string
+		readLoop    = readDone
 	)
 
 	for {
@@ -153,10 +158,11 @@ func (a *Agent) runClaudeUsageProbe(ctx context.Context) (string, error) {
 				return "", screenErr
 			}
 			return "", fmt.Errorf("claudecode: timed out waiting for Claude Code /usage panel: %w", probeCtx.Err())
-		case err := <-readDone:
-			if err != nil {
-				return "", fmt.Errorf("claudecode: read Claude Code /usage output: %w", err)
+		case <-readLoop:
+			if readErr != nil {
+				return "", fmt.Errorf("claudecode: read Claude Code /usage output: %w", readErr)
 			}
+			readLoop = nil // clean EOF: stop selecting it and wait for the process
 		case <-processDone:
 			if usageScreen != "" {
 				return usageScreen, nil

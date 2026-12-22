@@ -3,6 +3,7 @@ package claudecode
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -268,4 +269,37 @@ func mustLoadLocation(t *testing.T, name string) *time.Location {
 		t.Fatalf("LoadLocation(%q): %v", name, err)
 	}
 	return loc
+}
+
+// The probe used to receive readDone in its poll loop and again in its cleanup,
+// so a CLI that exited early (e.g. declining the folder trust prompt) hung the
+// turn forever.
+func TestGetUsage_ReturnsWhenCLIExitsEarly(t *testing.T) {
+	bin := t.TempDir()
+	script := "#!/bin/sh\nsleep 0.2\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// readDone and processDone race, so one pass could miss the hang.
+	for i := 0; i < 5; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		done := make(chan error, 1)
+		go func() {
+			_, err := (&Agent{}).GetUsage(ctx)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Error("GetUsage succeeded against a CLI that exited")
+			} else if !strings.Contains(err.Error(), "exited before /usage rendered") {
+				t.Errorf("error hides the early exit: %v", err)
+			}
+		case <-time.After(6 * time.Second):
+			t.Fatal("GetUsage hung after the CLI exited")
+		}
+		cancel()
+	}
 }
